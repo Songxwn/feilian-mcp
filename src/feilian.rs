@@ -211,9 +211,8 @@ impl Catalog {
                         let hits = chars
                             .iter()
                             .filter(|c| {
-                                let mut buf = [0u8; 4];
-                                let s = c.encode_utf8(&mut buf);
-                                api.name_lower.contains(s) || api.section_lower.contains(s)
+                                let ch = **c;
+                                api.name_lower.contains(ch) || api.section_lower.contains(ch)
                             })
                             .count();
                         let fraction = hits as f64 / chars.len() as f64;
@@ -280,7 +279,7 @@ impl Catalog {
                 api.name_lower == key_lower
                     || api.name_lower == target_lower
                     || api.path_lower == target_lower
-                    || api.path == target_path
+                    || api.summary.path == target_path
             })
             .collect();
         if exact.len() == 1 {
@@ -607,7 +606,6 @@ impl FeilianClient {
 
         loop {
             let token = self.access_token(need_refresh).await?;
-            need_refresh = false;
 
             let mut request = match method {
                 "GET" => self.http.get(&url),
