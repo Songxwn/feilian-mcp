@@ -3,7 +3,7 @@ services:
     image: ghcr.io/songxwn/feilian-mcp:latest
     container_name: feilian-mcp
     ports:
-      - "18080:8080"
+      - "8851:8080"
     environment:
       MCP_LISTEN: "0.0.0.0:8080"
       # 飞连服务端地址，按实际部署填写

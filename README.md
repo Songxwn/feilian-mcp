@@ -132,7 +132,7 @@ feilian-mcp --listen 0.0.0.0:8080
 
 ```bash
 docker run -d --name feilian-mcp \
-  -p 18080:8080 \
+  -p 8851:8080 \
   -e MCP_LISTEN=0.0.0.0:8080 \
   -e FEILIAN_BASE_URL="https://feilian.example.com" \
   -e FEILIAN_ACCESS_KEY_ID="your-access-key-id" \
@@ -145,10 +145,10 @@ docker run -d --name feilian-mcp \
 
 ```bash
 docker compose up -d
-curl -fsS http://127.0.0.1:18080/healthz
+curl -fsS http://127.0.0.1:8851/healthz
 ```
 
-远程 MCP 客户端填写 `http://<主机>:18080/mcp`。HTTP 传输为无状态模式，不签发会话 ID，容器重启不会出现会话过期问题。
+远程 MCP 客户端填写 `http://<主机>:8851/mcp`。HTTP 传输为无状态模式，不签发会话 ID，容器重启不会出现会话过期问题。
 
 > 容器默认以 HTTP 模式运行（`MCP_LISTEN=0.0.0.0:8080`）。如需在容器中使用 stdio：`docker run -i --rm -e MCP_LISTEN= -e FEILIAN_BASE_URL=... ghcr.io/songxwn/feilian-mcp:latest --stdio`。
 
