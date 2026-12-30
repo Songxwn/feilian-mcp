@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -190,7 +191,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "feilian_request",
-            "description": "调用内置文档目录中的飞连 OpenAPI 接口。服务器自动使用环境变量中的 AccessKey 获取并缓存 access_token，将其放入 Authorization 请求头后发送请求，返回响应内容（JSON 已格式化）。仅允许调用内置文档中的 /api/open/... 路径；路径中的 :参数（如 :type）请替换为实际值并做 URL 编码；查询参数放到 query 对象，POST 请求体放到 body。飞连接口常见的业务错误会以 HTTP 200 + 非 0 code 返回，请注意检查响应中的 code 和 message。",
+            "description": "调用内置文档目录中的飞连 OpenAPI 接口。服务器自动使用环境变量中的 AccessKey 获取并缓存 access_token，将其放入 Authorization 请求头后发送请求，返回响应内容（JSON 已格式化）。默认处于只读模式（FEILIAN_READ_ONLY=true），仅允许 GET；只有运营者显式设置 FEILIAN_READ_ONLY=false 后才允许 POST 写操作。仅允许调用内置文档中的 /api/open/... 路径；路径中的 :参数（如 :type）请替换为安全的实际值；查询参数放到 query 对象，POST 请求体放到 body。飞连接口常见的业务错误会以 HTTP 200 + 非 0 code 返回，请注意检查响应中的 code 和 message。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -410,9 +411,20 @@ async fn tool_request(app: &Arc<App>, args: &Value) -> (String, bool) {
             true,
         );
     }
-    if raw_path.contains('?') {
+    if raw_path.contains('?') || raw_path.contains('#') {
         return (
-            "path 中不要包含查询字符串，请把 ? 后面的参数放在 query 对象里".to_string(),
+            "path 中不要包含查询字符串或 URL 片段（? / #），查询参数请放在 query 对象里".to_string(),
+            true,
+        );
+    }
+    if raw_path.starts_with("//")
+        || raw_path.contains('\\')
+        || raw_path
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return (
+            "path 中不能包含反斜杠、双斜杠开头、空白或控制字符".to_string(),
             true,
         );
     }
@@ -421,6 +433,14 @@ async fn tool_request(app: &Arc<App>, args: &Value) -> (String, bool) {
         Ok(value) => value,
         Err(error) => return (error, true),
     };
+    if app.config.read_only && method != "GET" {
+        return (
+            format!(
+                "当前为只读模式（FEILIAN_READ_ONLY=true），已拒绝 {method} {path} 写操作。如需写操作，请显式设置 FEILIAN_READ_ONLY=false，并为 MCP 使用最小权限的飞连 AccessKey。"
+            ),
+            true,
+        );
+    }
 
     let query = match parsed.query {
         None | Some(Value::Null) => Vec::new(),
@@ -539,15 +559,30 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -
     Ok(())
 }
 
+const MIN_HTTP_TOKEN_LEN: usize = 32;
+
 pub async fn run_http(app: Arc<App>, listen: &str) -> Result<(), String> {
     let addr = normalize_listen(listen);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|error| format!("监听 {addr} 失败: {error}"))?;
-    let local_addr = listener
+    let local = listener
         .local_addr()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|_| addr.clone());
+        .map_err(|error| format!("读取监听地址失败: {error}"))?;
+    let local_addr = local.to_string();
+    let http_token = app
+        .config
+        .http_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    validate_http_security(local.ip(), http_token)?;
+    if http_token.is_none() {
+        eprintln!(
+            "[feilian-mcp] 警告: 未设置 MCP_HTTP_TOKEN，仅允许本机回环访问，并校验 Origin/Host 与 Content-Type。"
+        );
+    }
+
     let router = Router::new()
         .route("/", get(index_handler))
         .route("/healthz", get(healthz_handler))
@@ -561,6 +596,26 @@ pub async fn run_http(app: Arc<App>, listen: &str) -> Result<(), String> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|error| format!("HTTP 服务异常: {error}"))
+}
+
+/// HTTP 模式安全校验：非回环监听必须配置足够长的 MCP_HTTP_TOKEN。
+fn validate_http_security(listen_ip: IpAddr, http_token: Option<&str>) -> Result<(), String> {
+    if let Some(token) = http_token {
+        let length = token.chars().count();
+        if length < MIN_HTTP_TOKEN_LEN {
+            return Err(format!(
+                "MCP_HTTP_TOKEN 过短（当前 {length} 个字符），请至少使用 {MIN_HTTP_TOKEN_LEN} 个字符的随机值，例如: openssl rand -hex 24"
+            ));
+        }
+        return Ok(());
+    }
+    if listen_ip.is_loopback() {
+        Ok(())
+    } else {
+        Err(format!(
+            "HTTP 模式监听非回环地址 {listen_ip} 时必须设置 MCP_HTTP_TOKEN（至少 {MIN_HTTP_TOKEN_LEN} 个字符的随机值，例如: openssl rand -hex 24）；仅本机使用请改为 --listen 127.0.0.1:8080。"
+        ))
+    }
 }
 
 fn normalize_listen(listen: &str) -> String {
@@ -584,12 +639,40 @@ async fn index_handler(State(app): State<Arc<App>>) -> impl IntoResponse {
         "version": version(),
         "apis": app.catalog.len(),
         "mcp_endpoint": "/mcp",
-        "health": "/healthz"
+        "health": "/healthz",
+        "read_only": app.config.read_only
     }))
 }
 
 async fn mcp_handler(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(expected) = app.config.http_token.as_deref() {
+    // 浏览器跨站 / DNS rebinding 防护：存在 Origin 时必须在白名单中
+    if !origin_allowed(&headers, &app.config.allowed_origins) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "forbidden_origin",
+                "message": "Origin 不在 MCP_ALLOWED_ORIGINS 允许列表中；非浏览器 MCP 客户端请不要发送 Origin"
+            })),
+        )
+            .into_response();
+    }
+    if !host_allowed(&headers, &app) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "forbidden_host",
+                "message": "Host 不被允许；请使用允许的主机名访问，或通过 MCP_ALLOWED_HOSTS 配置允许的主机名"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(expected) = app
+        .config
+        .http_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
         if !http_token_valid(&headers, expected) {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -600,6 +683,16 @@ async fn mcp_handler(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
             )
                 .into_response();
         }
+    }
+    if !is_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            axum::Json(json!({
+                "error": "unsupported_media_type",
+                "message": "Content-Type 必须为 application/json"
+            })),
+        )
+            .into_response();
     }
 
     let payload: Value = match serde_json::from_slice(&body) {
@@ -621,24 +714,115 @@ async fn mcp_handler(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     }
 }
 
+fn origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
+    let Some(value) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = value.to_str() else {
+        return false;
+    };
+    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    if origin.is_empty() {
+        return false;
+    }
+    allowed
+        .iter()
+        .any(|item| item.trim().trim_end_matches('/').eq_ignore_ascii_case(&origin))
+}
+
+fn normalize_host(value: &str) -> String {
+    let host = value.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        if let Some(end) = host.find(']') {
+            return host[..=end].to_string();
+        }
+    }
+    if let Some((name, port)) = host.rsplit_once(':') {
+        if !name.contains(':') && !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) {
+            return name.to_string();
+        }
+    }
+    host
+}
+
+fn host_allowed(headers: &HeaderMap, app: &App) -> bool {
+    let configured = &app.config.allowed_hosts;
+    let has_token = app
+        .config
+        .http_token
+        .as_deref()
+        .map(|token| !token.trim().is_empty())
+        .unwrap_or(false);
+    // 配置了 MCP_ALLOWED_HOSTS，或本地无 token 模式时强制校验 Host；
+    // 配置了 token 且未指定 Host 白名单时依赖 token/origin 防护，允许任意主机名。
+    if configured.is_empty() && has_token {
+        return true;
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(normalize_host)
+    else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if !configured.is_empty() {
+        return configured
+            .iter()
+            .any(|allowed| normalize_host(allowed) == host);
+    }
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .map(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+        difference |= *left_byte ^ *right_byte;
+    }
+    difference == 0
+}
+
+fn token_matches(candidate: &str, expected: &str) -> bool {
+    constant_time_eq(candidate.as_bytes(), expected.as_bytes())
+}
+
 fn http_token_valid(headers: &HeaderMap, expected: &str) -> bool {
     let bearer_ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(|value| {
             let value = value.trim();
-            value == expected
+            token_matches(value, expected)
                 || value
                     .strip_prefix("Bearer ")
                     .or_else(|| value.strip_prefix("bearer "))
-                    .map(|token| token.trim() == expected)
+                    .map(|token| token_matches(token.trim(), expected))
                     .unwrap_or(false)
         })
         .unwrap_or(false);
     let api_key_ok = headers
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim() == expected)
+        .map(|value| token_matches(value.trim(), expected))
         .unwrap_or(false);
     bearer_ok || api_key_ok
 }
@@ -669,16 +853,27 @@ mod tests {
     use super::*;
     use crate::feilian::{App, Catalog, Config};
 
-    fn test_app() -> Arc<App> {
-        let config = Config {
+    fn base_config() -> Config {
+        Config {
             base_url: None,
             access_key_id: None,
             access_key_secret: None,
             static_token: None,
             http_token: None,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allow_insecure_http: false,
+            read_only: true,
             timeout_secs: 10,
-        };
+        }
+    }
+
+    fn test_app_with(config: Config) -> Arc<App> {
         Arc::new(App::with_catalog(config, Catalog::from_embedded()))
+    }
+
+    fn test_app() -> Arc<App> {
+        test_app_with(base_config())
     }
 
     async fn rpc(app: &Arc<App>, request: Value) -> Value {
@@ -787,6 +982,7 @@ mod tests {
         let (text, is_error) = call_tool(&app, "feilian_auth_status", json!({})).await;
         assert!(!is_error, "{text}");
         assert!(text.contains("\"token_mode\": \"none\""), "{text}");
+        assert!(text.contains("\"read_only\": true"), "{text}");
     }
 
     #[tokio::test]
@@ -834,5 +1030,150 @@ mod tests {
         )
         .await;
         assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn request_rejects_fragments_and_unsafe_path_parameters() {
+        let app = test_app();
+        let (text, is_error) = call_tool(
+            &app,
+            "feilian_request",
+            json!({ "path": "/api/open/v1/security/edlp/events/evidence/file#x" }),
+        )
+        .await;
+        assert!(is_error);
+        assert!(text.contains("片段"), "{text}");
+
+        let (text, is_error) = call_tool(
+            &app,
+            "feilian_request",
+            json!({ "path": "/api/open/v1/security/edlp/events/evidence/..%2Ftoken" }),
+        )
+        .await;
+        assert!(is_error);
+        assert!(text.contains("不在内置"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_post_until_disabled() {
+        let app = test_app();
+        let (text, is_error) = call_tool(
+            &app,
+            "feilian_request",
+            json!({
+                "path": "/api/open/v1/department/create",
+                "body": { "name": "x", "parent_id": "od_x", "type": 2 }
+            }),
+        )
+        .await;
+        assert!(is_error);
+        assert!(text.contains("只读模式"), "{text}");
+
+        let mut config = base_config();
+        config.read_only = false;
+        let writable_app = test_app_with(config);
+        let (text, is_error) = call_tool(
+            &writable_app,
+            "feilian_request",
+            json!({ "path": "/api/open/v1/department/create", "body": { "name": "x" } }),
+        )
+        .await;
+        assert!(is_error);
+        // 写操作放行后才会进入客户端请求阶段，此时因未配置 base_url 报错
+        assert!(text.contains("FEILIAN_BASE_URL"), "{text}");
+    }
+
+    #[test]
+    fn http_security_validation_requires_token_for_non_loopback() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let any: IpAddr = "0.0.0.0".parse().unwrap();
+        assert!(validate_http_security(loopback, None).is_ok());
+        assert!(validate_http_security(any, None).is_err());
+        assert!(validate_http_security(any, Some("too-short")).is_err());
+        assert!(validate_http_security(loopback, Some("short")).is_err());
+        let strong = "a".repeat(MIN_HTTP_TOKEN_LEN);
+        assert!(validate_http_security(any, Some(&strong)).is_ok());
+    }
+
+    #[test]
+    fn origin_host_and_content_type_checks() {
+        let mut headers = HeaderMap::new();
+        assert!(origin_allowed(&headers, &[]));
+        headers.insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!origin_allowed(&headers, &[]));
+        assert!(origin_allowed(
+            &headers,
+            &["https://evil.example".to_string()]
+        ));
+        assert!(!origin_allowed(
+            &headers,
+            &["https://good.example".to_string()]
+        ));
+
+        headers.remove(header::ORIGIN);
+        let app = test_app();
+        assert!(!host_allowed(&headers, &app));
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("evil.example:8080"),
+        );
+        assert!(!host_allowed(&headers, &app));
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("127.0.0.1:8080"),
+        );
+        assert!(host_allowed(&headers, &app));
+
+        let mut config = base_config();
+        config.http_token = Some("a".repeat(MIN_HTTP_TOKEN_LEN));
+        let token_app = test_app_with(config);
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("mcp.example.com:8080"),
+        );
+        assert!(host_allowed(&headers, &token_app));
+
+        let mut config = base_config();
+        config.allowed_hosts = vec!["mcp.example.com".to_string()];
+        let host_app = test_app_with(config);
+        assert!(host_allowed(&headers, &host_app));
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("evil.example"),
+        );
+        assert!(!host_allowed(&headers, &host_app));
+
+        let mut headers = HeaderMap::new();
+        assert!(!is_json_content_type(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain"),
+        );
+        assert!(!is_json_content_type(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert!(is_json_content_type(&headers));
+    }
+
+    #[test]
+    fn bearer_and_api_key_validation() {
+        let expected = "a".repeat(MIN_HTTP_TOKEN_LEN);
+        let mut headers = HeaderMap::new();
+        assert!(!http_token_valid(&headers, &expected));
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {expected}")).unwrap(),
+        );
+        assert!(http_token_valid(&headers, &expected));
+        headers.insert(
+            "x-api-key",
+            axum::http::HeaderValue::from_str(&expected).unwrap(),
+        );
+        assert!(http_token_valid(&headers, &expected));
     }
 }
