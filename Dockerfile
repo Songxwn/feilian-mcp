@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools ca-certificates \
@@ -9,16 +9,16 @@ RUN apt-get update \
 
 WORKDIR /src
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
 
 ARG VERSION=dev
 ENV FEILIAN_MCP_VERSION=${VERSION}
 
-RUN cargo build --release --target x86_64-unknown-linux-musl
+RUN cargo build --release --locked --target x86_64-unknown-linux-musl
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

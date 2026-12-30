@@ -36,6 +36,14 @@ pub struct Config {
     pub static_token: Option<String>,
     /// 可选：保护 HTTP MCP 端点的 Bearer Token
     pub http_token: Option<String>,
+    /// 允许的浏览器 Origin（逗号分隔）；为空时拒绝任何携带 Origin 的请求
+    pub allowed_origins: Vec<String>,
+    /// 允许的 Host 主机名（逗号分隔）；为空时在无 token 的本地模式只允许回环主机名
+    pub allowed_hosts: Vec<String>,
+    /// 允许对非回环地址使用明文 http:// 的 FEILIAN_BASE_URL（仅建议本地测试）
+    pub allow_insecure_http: bool,
+    /// 只读模式：默认 true，拒绝所有非 GET 的飞连接口调用
+    pub read_only: bool,
     pub timeout_secs: u64,
 }
 
@@ -59,6 +67,35 @@ impl Config {
             .and_then(|value| value.parse::<u64>().ok())
             .map(|value| value.clamp(1, 300))
             .unwrap_or(30);
+        let split_list = |names: &[&str]| -> Vec<String> {
+            get(names)
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(|item| item.trim().to_ascii_lowercase())
+                        .filter(|item| !item.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let allowed_origins = split_list(&["MCP_ALLOWED_ORIGINS"])
+            .into_iter()
+            .map(|origin| origin.trim_end_matches('/').to_string())
+            .collect();
+        let allowed_hosts = split_list(&["MCP_ALLOWED_HOSTS"]);
+        let allow_insecure_http = matches!(
+            get(&["FEILIAN_ALLOW_INSECURE_HTTP"])
+                .map(|value| value.to_ascii_lowercase())
+                .as_deref(),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        );
+        // 默认只读：只有显式设置 false/0/no/off 时才允许 POST 写操作
+        let read_only = !matches!(
+            get(&["FEILIAN_READ_ONLY"])
+                .map(|value| value.to_ascii_lowercase())
+                .as_deref(),
+            Some("false") | Some("0") | Some("no") | Some("off")
+        );
 
         Self {
             base_url,
@@ -66,6 +103,10 @@ impl Config {
             access_key_secret: get(&["FEILIAN_ACCESS_KEY_SECRET", "FEILIAN_APP_SECRET"]),
             static_token: get(&["FEILIAN_ACCESS_TOKEN"]),
             http_token: get(&["MCP_HTTP_TOKEN", "MCP_AUTH_TOKEN"]),
+            allowed_origins,
+            allowed_hosts,
+            allow_insecure_http,
+            read_only,
             timeout_secs,
         }
     }
@@ -404,6 +445,16 @@ pub fn normalize_path(path: &str) -> String {
     path
 }
 
+/// 文档中的路径参数段只允许安全字符，禁止点段、编码斜杠、片段和控制字符。
+fn is_safe_path_param(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > 256 || segment == "." || segment == ".." {
+        return false;
+    }
+    segment
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~'))
+}
+
 fn path_pattern_matches(pattern: &str, path: &str) -> bool {
     let pattern_parts: Vec<&str> = pattern.trim_end_matches('/').split('/').collect();
     let path_parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
@@ -415,7 +466,7 @@ fn path_pattern_matches(pattern: &str, path: &str) -> bool {
         .zip(path_parts.iter())
         .all(|(pattern_part, path_part)| {
             if let Some(name) = pattern_part.strip_prefix(':') {
-                !name.is_empty() && !path_part.is_empty()
+                !name.is_empty() && is_safe_path_param(path_part)
             } else {
                 pattern_part == path_part
             }
@@ -468,17 +519,39 @@ impl FeilianClient {
     }
 
     fn require_base_url(&self) -> Result<String, String> {
-        match &self.config.base_url {
-            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                Ok(url.trim_end_matches('/').to_string())
-            }
-            Some(url) => Err(format!(
-                "FEILIAN_BASE_URL 必须以 http:// 或 https:// 开头，当前值为: {url}"
-            )),
-            None => Err(
+        let Some(raw_url) = &self.config.base_url else {
+            return Err(
                 "未配置 FEILIAN_BASE_URL。请把它设为飞连服务端地址，例如 https://feilian.example.com"
                     .to_string(),
-            ),
+            );
+        };
+        let url = raw_url.trim_end_matches('/');
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|error| format!("FEILIAN_BASE_URL 不是合法的 URL（{url}）: {error}"))?;
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("FEILIAN_BASE_URL 不能包含查询字符串或 URL 片段".to_string());
+        }
+        match parsed.scheme() {
+            "https" => Ok(url.to_string()),
+            "http" => {
+                let host = parsed.host_str().unwrap_or_default();
+                let loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or(false);
+                if loopback || self.config.allow_insecure_http {
+                    Ok(url.to_string())
+                } else {
+                    Err(
+                        "FEILIAN_BASE_URL 必须使用 https:// 以避免 access_token 和业务数据明文传输；仅在本地测试时可使用 localhost/127.0.0.1，或显式设置 FEILIAN_ALLOW_INSECURE_HTTP=1"
+                            .to_string(),
+                    )
+                }
+            }
+            other => Err(format!(
+                "FEILIAN_BASE_URL 仅支持 http:// 或 https://，当前协议为: {other}"
+            )),
         }
     }
 
@@ -587,6 +660,7 @@ impl FeilianClient {
             "credentials_configured": token_mode != "none",
             "token_cached": guard.token.is_some(),
             "token_expires_in_seconds": expires_in,
+            "read_only": self.config.read_only,
             "timeout_secs": self.config.timeout_secs,
         })
     }
@@ -600,7 +674,15 @@ impl FeilianClient {
         force_refresh_token: bool,
     ) -> Result<HttpOutcome, String> {
         let base_url = self.require_base_url()?;
-        let url = format!("{base_url}{path}");
+        let base = reqwest::Url::parse(&format!("{base_url}/"))
+            .map_err(|error| format!("FEILIAN_BASE_URL 不是合法的 URL: {error}"))?;
+        let url = reqwest::Url::parse(&format!("{base_url}{path}"))
+            .map_err(|error| format!("构造请求 URL 失败（{path}）: {error}"))?;
+        if url.origin() != base.origin() || url.fragment().is_some() {
+            return Err(format!(
+                "拒绝请求：目标 URL 与 FEILIAN_BASE_URL 不同源或包含片段（{path}）"
+            ));
+        }
         let mut need_refresh = force_refresh_token;
         let mut retried = false;
 
@@ -608,8 +690,8 @@ impl FeilianClient {
             let token = self.access_token(need_refresh).await?;
 
             let mut request = match method {
-                "GET" => self.http.get(&url),
-                "POST" => self.http.post(&url),
+                "GET" => self.http.get(url.clone()),
+                "POST" => self.http.post(url.clone()),
                 other => return Err(format!("不支持的 HTTP 方法: {other}")),
             };
             if !query.is_empty() {
@@ -828,5 +910,64 @@ mod tests {
         assert!(pairs.iter().any(|(k, v)| k == "flag" && v == "true"));
         assert!(pairs.iter().any(|(k, v)| k == "tags" && v == "a,b"));
         assert!(!pairs.iter().any(|(k, _)| k == "empty"));
+    }
+
+    #[test]
+    fn path_parameters_reject_unsafe_segments() {
+        let catalog = Catalog::from_embedded();
+        for bad in [
+            "/api/open/v1/security/edlp/events/evidence/file#x",
+            "/api/open/v1/security/edlp/events/evidence/..",
+            "/api/open/v1/security/edlp/events/evidence/.",
+            "/api/open/v1/security/edlp/events/evidence/..%2Ftoken",
+            "/api/open/v1/security/edlp/events/evidence/a\\b",
+            "/api/open/v1/security/edlp/events/evidence/file?x=1",
+        ] {
+            assert!(
+                catalog.resolve_request(None, bad).is_err(),
+                "unsafe path should be rejected: {bad}"
+            );
+        }
+        assert!(catalog
+            .resolve_request(None, "/api/open/v1/security/edlp/events/evidence/screenshot")
+            .is_ok());
+    }
+
+    fn test_config(base_url: Option<&str>) -> Config {
+        Config {
+            base_url: base_url.map(str::to_string),
+            access_key_id: None,
+            access_key_secret: None,
+            static_token: None,
+            http_token: None,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allow_insecure_http: false,
+            read_only: true,
+            timeout_secs: 10,
+        }
+    }
+
+    #[test]
+    fn base_url_requires_https_for_remote_hosts() {
+        let remote_http = FeilianClient::new(test_config(Some("http://feilian.example.com")));
+        let err = remote_http.require_base_url().unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+
+        let remote_https = FeilianClient::new(test_config(Some("https://feilian.example.com/")));
+        assert_eq!(
+            remote_https.require_base_url().unwrap(),
+            "https://feilian.example.com"
+        );
+
+        let local_http = FeilianClient::new(test_config(Some("http://127.0.0.1:8080")));
+        assert!(local_http.require_base_url().is_ok());
+
+        let mut insecure = test_config(Some("http://feilian.example.com"));
+        insecure.allow_insecure_http = true;
+        assert!(FeilianClient::new(insecure).require_base_url().is_ok());
+
+        let with_query = FeilianClient::new(test_config(Some("https://feilian.example.com/?x=1")));
+        assert!(with_query.require_base_url().is_err());
     }
 }
