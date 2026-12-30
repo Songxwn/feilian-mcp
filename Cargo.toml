@@ -1,6 +1,6 @@
 [package]
 name = "feilian-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "MCP server for Feilian OpenAPI: search API docs and call Feilian APIs from AI clients"
 license = "MIT"
