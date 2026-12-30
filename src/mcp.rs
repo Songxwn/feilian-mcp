@@ -94,7 +94,7 @@ async fn handle_single(app: &Arc<App>, payload: Value) -> Option<Value> {
     let outcome: Result<Value, RpcError> = match method.as_str() {
         "initialize" => Ok(initialize_result(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => Ok(json!({ "tools": tool_definitions(app.catalog.len()) })),
         "tools/call" => call_tool(app, &params).await,
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
@@ -138,11 +138,14 @@ fn initialize_result(params: &Value) -> Value {
 // Tool definitions
 // ---------------------------------------------------------------------------
 
-fn tool_definitions() -> Vec<Value> {
+fn tool_definitions(api_count: usize) -> Vec<Value> {
+    let search_description = format!(
+        "搜索内置的飞连 OpenAPI 接口目录（{api_count} 个接口）。按关键词匹配 API 名称、路径、分类、接口描述和参数名，返回匹配的接口列表（名称、方法、路径、分类、描述）。建议先用本工具找到目标接口，再用 feilian_get_api_doc 查看参数说明，最后调用 feilian_request。"
+    );
     vec![
         json!({
             "name": "feilian_search_apis",
-            "description": "搜索内置的飞连 OpenAPI 接口目录（240 个接口）。按关键词匹配 API 名称、路径、分类、接口描述和参数名，返回匹配的接口列表（名称、方法、路径、分类、描述）。建议先用本工具找到目标接口，再用 feilian_get_api_doc 查看参数说明，最后调用 feilian_request。",
+            "description": search_description,
             "inputSchema": {
                 "type": "object",
                 "properties": {

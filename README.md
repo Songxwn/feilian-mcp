@@ -2,7 +2,8 @@
 
 用 Rust 编写的飞连 OpenAPI MCP 服务器，让 AI 客户端可以搜索飞连接口文档、读取参数说明，并直接调用飞连 OpenAPI。
 
-- **内置 API 目录**：内嵌 240 个飞连 OpenAPI 接口（18 个分类，来自 `assets/feilian_openapi.md`）
+- **内置 API 目录**：内嵌 368 个飞连 OpenAPI 接口（21 个分类，来自 2026-11 修订版文档 `assets/feilian_openapi.md`）
+  - 2026-11 更新新增/扩充了：代理访问管理（`/api/open/v1/ztna/...`）、数据安全（DLP，`/api/open/v1/dlp/...`）、安全 Web 网关（SWG，`/api/open/v1/swg/...`）、MDM 管控（应用分发、文件管理、固件锁、远程脚本/命令等）、资源管理（自定义应用/网站分类、标签库、网络区域）以及用户增量更新、VPN V2 资源接口等
 - **传输方式**：本地 `stdio`，以及无状态 **Streamable HTTP**（`POST /mcp`，适合容器和远程 Agent）
 - **自动鉴权**：使用 `FEILIAN_ACCESS_KEY_ID` / `FEILIAN_ACCESS_KEY_SECRET` 调用 `/api/open/v1/token` 获取 `access_token`，自动缓存、过期前刷新、401/403 自动重试一次
 - **安全默认值**：
@@ -94,10 +95,10 @@
 从 [Releases](https://github.com/Songxwn/feilian-mcp/releases) 下载 `feilian-mcp_vX.Y.Z_linux_amd64.tar.gz`（musl 静态编译，无需系统依赖）：
 
 ```bash
-# 以 v0.2.0 为例，其他版本替换版本号即可
-curl -fLO https://github.com/Songxwn/feilian-mcp/releases/download/v0.2.0/feilian-mcp_v0.2.0_linux_amd64.tar.gz
-tar -xzf feilian-mcp_v0.2.0_linux_amd64.tar.gz
-sudo install -m 0755 feilian-mcp_v0.2.0_linux_amd64/feilian-mcp /usr/local/bin/feilian-mcp
+# 以 v0.3.0 为例，其他版本替换版本号即可
+curl -fLO https://github.com/Songxwn/feilian-mcp/releases/download/v0.3.0/feilian-mcp_v0.3.0_linux_amd64.tar.gz
+tar -xzf feilian-mcp_v0.3.0_linux_amd64.tar.gz
+sudo install -m 0755 feilian-mcp_v0.3.0_linux_amd64/feilian-mcp /usr/local/bin/feilian-mcp
 feilian-mcp --version
 ```
 
@@ -206,8 +207,8 @@ curl -fsS http://127.0.0.1:8851/healthz
 发布新版本只需在 GitHub 上创建一个 `v*` 标签（版本号与 `Cargo.toml` 保持一致）：
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 随后 Actions 会自动产出 Release 附件和 GHCR 镜像。
@@ -228,4 +229,4 @@ git push origin v0.2.0
 
 ### 重新生成内置文档
 
-`assets/feilian_openapi.md` 是由《飞连_Open API说明文档》PDF 转换得到的 Markdown。更新文档后替换该文件即可，服务启动时会自动重新解析接口目录。
+`assets/feilian_openapi.md` 是由《飞连_Open API说明文档》PDF 转换得到的 Markdown（当前对应 2026-11 修订版：1,215 页、368 个 API 接口、21 个分类）。更新文档后替换该文件并更新 `src/feilian.rs` 中接口数量相关断言即可，服务启动时会自动重新解析接口目录。

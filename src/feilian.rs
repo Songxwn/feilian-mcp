@@ -811,12 +811,25 @@ mod tests {
     #[test]
     fn embedded_catalog_is_parsed() {
         let catalog = Catalog::from_embedded();
-        assert!(catalog.len() >= 230, "api count = {}", catalog.len());
+        assert!(catalog.len() >= 360, "api count = {}", catalog.len());
         assert!(catalog.apis().iter().any(|api| api.summary.path == TOKEN_PATH));
         assert!(catalog
             .apis()
             .iter()
             .any(|api| api.summary.name == "部门 - 获取部门列表"));
+        // 2026-11 文档新增的分类与接口
+        assert!(catalog.apis().iter().any(|api| {
+            api.summary.name == "代理访问 - 获取代理应用列表"
+                && api.summary.category == "开放平台-代理访问管理"
+        }));
+        assert!(catalog
+            .apis()
+            .iter()
+            .any(|api| api.summary.path == "/api/open/v1/swg/devices/bypass/token"));
+        assert!(catalog
+            .apis()
+            .iter()
+            .any(|api| api.summary.category == "开放平台-数据安全"));
     }
 
     #[test]
@@ -835,6 +848,12 @@ mod tests {
         assert!(!vpn.is_empty());
         assert!(vpn.iter().all(|api| api.summary.category.contains("VPN")));
 
+        let swg = catalog.search("临时放行令牌", Some("开放平台-安全 Web 网关"), 5);
+        assert!(!swg.is_empty());
+        assert!(swg
+            .iter()
+            .any(|api| api.summary.path == "/api/open/v1/swg/devices/bypass/token"));
+
         let none = catalog.search("zzzz-not-exist-qqq", None, 5);
         assert!(none.is_empty());
     }
@@ -852,6 +871,9 @@ mod tests {
 
         let by_method_path = catalog.find_doc("GET /api/open/v1/department/list").unwrap();
         assert_eq!(by_method_path.summary.path, "/api/open/v1/department/list");
+
+        let ztna = catalog.find_doc("/api/open/v1/ztna/application/list").unwrap();
+        assert_eq!(ztna.summary.category, "开放平台-代理访问管理");
 
         assert!(catalog.find_doc("").is_err());
     }
@@ -886,6 +908,11 @@ mod tests {
             .unwrap();
         assert!(!method.is_empty());
         assert_eq!(path, "/api/open/v1/security/edlp/events/evidence/file");
+
+        let (method, _) = catalog
+            .resolve_request(Some("POST"), "/api/open/v1/resource/url/category/custom/domains/add")
+            .unwrap();
+        assert_eq!(method, "POST");
 
         let err = catalog
             .resolve_request(Some("PUT"), "/api/open/v1/department/list")
